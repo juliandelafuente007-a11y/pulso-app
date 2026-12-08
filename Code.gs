@@ -1,18 +1,19 @@
 /**
- * PULSO — Backend en la Nube Endurecido (Google Drive + Google Calendar en vivo)
+ * PULSO — Torre de Control Multi-Gantt en la Nube (Google Drive + Docs + Calendar + Hojas Gantt)
  * Incluye: KDF SHA-256 iterado con sal aleatoria, bloqueo anti-fuerza bruta,
- * almacenamiento Base64 inmune a fórmulas y lectura segura de Google Calendar.
+ * sincronización bidireccional con Hojas PROYECTOS GANTT (A:V), creación automática de
+ * Google Docs en la carpeta del colegio/empresa, escritura en Google Calendar sin duplicados
+ * y clonado de la plantilla maestra de Gantt en 1 clic.
  *
- * PUESTA EN MARCHA (2 MINUTOS):
+ * PUESTA EN MARCHA / ACTUALIZACIÓN (2 MINUTOS):
  * 1. Abre tu hoja "PULSO_CLOUD_DB_JFB" en Google Sheets.
  * 2. Menú superior: Extensiones -> Apps Script.
- * 3. Borra el código de ejemplo, pega TODO este archivo y pulsa Guardar.
- * 4. Arriba a la derecha: Implementar -> Nueva implementación:
- *    - Tipo: "Aplicación web"
- *    - Ejecutar como: "Yo"
- *    - Quién tiene acceso: "Cualquier usuario" (protegido por tu Clave Secreta + bloqueo anti-intentos)
- * 5. Autoriza permisos (Sheets y Calendar) y copia la URL terminada en /exec.
- * 6. En Pulso -> botón "Activar nube", pega la URL /exec y tu Clave Secreta (mín. 10 caracteres).
+ * 3. Reemplaza TODO el código por este archivo y pulsa Guardar.
+ * 4. Arriba a la derecha: Implementar -> Gestionar implementaciones -> Editar (icono lápiz)
+ *    -> Versión: "Nueva versión" -> Implementar (autoriza Drive, Docs, Sheets y Calendar si lo pide).
+ *    (Si es la primera vez: Implementar -> Nueva implementación -> Aplicación web ->
+ *    Ejecutar como: "Yo" / Quién tiene acceso: "Cualquier usuario").
+ * 5. En Pulso -> botón "Nube", conecta con tu URL /exec y tu Clave Secreta.
  */
 
 const RAW_JSON_SHEET = '_PULSO_JSON';
@@ -22,14 +23,19 @@ const PIN_SALT_PROP = 'PULSO_PIN_SALT';
 const FAIL_COUNT_PROP = 'PULSO_FAIL_COUNT';
 const LOCKOUT_UNTIL_PROP = 'PULSO_LOCKOUT_UNTIL_MS';
 const REVISION_PROP = 'PULSO_REVISION';
+const MASTER_GANTT_ID_PROP = 'PULSO_MASTER_GANTT_ID';
+const DEFAULT_MASTER_GANTT_ID = '1xRvxjCVJ961p_SAvdQGHnTRMoSQAgyres6Ucz8BXxvA';
 const CHUNK_LENGTH = 40000;
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCKOUT_WINDOW_MS = 15 * 60 * 1000;
+const GANTT_FIRST_ROW = 5;
+const GANTT_LAST_ROW = 204;
 
 function doGet() {
   return jsonOut_({
     ok: true,
-    service: 'Pulso Cloud Sync',
+    service: 'Pulso Torre de Control Multi-Gantt',
+    version: '2.0.0',
     hint: 'Conecta desde la aplicación Pulso usando tu clave secreta.',
   });
 }
@@ -38,7 +44,7 @@ function doPost(e) {
   const lock = LockService.getScriptLock();
   let hasLock = false;
   try {
-    lock.waitLock(15000);
+    lock.waitLock(20000);
     hasLock = true;
 
     const rawBody = (e && e.postData && e.postData.contents) || '{}';
@@ -73,12 +79,19 @@ function doPost(e) {
     if (action === 'pull') {
       const savedState = readStateFromSheet_();
       const liveEvents = fetchLiveCalendarEvents_();
+      const calendars = listWritableCalendars_();
+      let ganttSnapshots = [];
+      if (payload.syncGantts !== false && savedState && Array.isArray(savedState.lists)) {
+        ganttSnapshots = readAllGanttSnapshotsFromLists_(savedState.lists);
+      }
       return jsonOut_({
         ok: true,
         pinInitialized: authCheck.justInitialized,
         revision: currentRevision,
         state: savedState,
         liveEvents: liveEvents,
+        calendars: calendars,
+        ganttSnapshots: ganttSnapshots,
         syncedAt: new Date().toISOString(),
       });
     }
@@ -101,24 +114,79 @@ function doPost(e) {
       props.setProperty(REVISION_PROP, String(nextRevision));
       writeReadableTasksTab_(incomingState);
       const liveEvents = fetchLiveCalendarEvents_();
+      const calendars = listWritableCalendars_();
       return jsonOut_({
         ok: true,
         pinInitialized: authCheck.justInitialized,
         revision: nextRevision,
         liveEvents: liveEvents,
+        calendars: calendars,
         syncedAt: new Date().toISOString(),
       });
     }
 
-    return jsonOut_({ ok: false, error: 'Acción no reconocida.' });
+    if (action === 'syncGantts') {
+      const schools = Array.isArray(payload.schools) ? payload.schools : [];
+      const ganttSnapshots = schools
+        .filter(function (s) {
+          return s && s.listId && s.ganttSheetUrl;
+        })
+        .map(function (s) {
+          return readGanttSheetSnapshot_(String(s.listId), String(s.ganttSheetUrl));
+        });
+      return jsonOut_({
+        ok: true,
+        ganttSnapshots: ganttSnapshots,
+        calendars: listWritableCalendars_(),
+        liveEvents: fetchLiveCalendarEvents_(),
+        syncedAt: new Date().toISOString(),
+      });
+    }
+
+    if (action === 'executeWorkflow') {
+      const wf = payload.workflow || {};
+      const results = executeOperationalWorkflow_(wf);
+      return jsonOut_({
+        ok: true,
+        results: results,
+        liveEvents: fetchLiveCalendarEvents_(),
+        syncedAt: new Date().toISOString(),
+      });
+    }
+
+    if (action === 'upsertGanttTask') {
+      const taskReq = payload.task || {};
+      const res = handleUpsertGanttTask_(taskReq);
+      return jsonOut_({
+        ok: true,
+        gantt: res.gantt,
+        calendar: res.calendar,
+        doc: res.doc,
+        liveEvents: fetchLiveCalendarEvents_(),
+        syncedAt: new Date().toISOString(),
+      });
+    }
+
+    if (action === 'provisionSchoolGantt') {
+      const req = payload.project || {};
+      const provisioned = provisionSchoolGantt_(req);
+      return jsonOut_(provisioned);
+    }
+
+    return jsonOut_({ ok: false, error: 'Acción no reconocida: ' + action });
   } catch (err) {
-    return jsonOut_({ ok: false, error: 'Error procesando sincronización.' });
+    const msg = err && err.message ? String(err.message) : 'Error procesando sincronización.';
+    return jsonOut_({ ok: false, error: msg });
   } finally {
     if (hasLock) {
       lock.releaseLock();
     }
   }
 }
+
+/* ============================================================================
+ * SEGURIDAD Y AUTENTICACIÓN (KDF SHA-256 + Anti Fuerza Bruta)
+ * ========================================================================== */
 
 function bytesToHex_(bytes) {
   return bytes
@@ -197,6 +265,10 @@ function verifyOrInitializeSecret_(secret) {
   return { allowed: false, lockedOut: false, justInitialized: false };
 }
 
+/* ============================================================================
+ * PERSISTENCIA EN HOJA PULSO_CLOUD_DB_JFB
+ * ========================================================================== */
+
 function getOrCreateSheet_(name) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let sh = ss.getSheetByName(name);
@@ -263,29 +335,33 @@ function writeReadableTasksTab_(stateObj) {
 
   const rows = [
     [
-      'Colegio / Lista',
+      'Colegio / Empresa',
+      'ID Gantt',
       'Estado',
       'Prioridad',
       'Tarea',
       'Inicio',
       'Vencimiento',
       'Horario',
-      'Esperando a',
+      'Responsable / Espera',
       'Avance',
+      'Documento',
     ],
   ];
 
   (stateObj.tasks || []).forEach(function (t) {
     rows.push([
       String(listMap[t.listId] || t.listId),
+      String(t.ganttTaskId || ''),
       t.completed ? 'Completada' : String(t.section || ''),
       String(t.priority || ''),
       String(t.title || ''),
       String(t.startDate || ''),
       String(t.dueDate || ''),
       t.startTime && t.endTime ? t.startTime + '-' + t.endTime : '',
-      String(t.waitingOn || ''),
+      String(t.waitingOn || t.ganttResponsible || ''),
       String(t.completed ? 100 : t.progressPct || 0) + '%',
+      String(t.docUrl || ''),
     ]);
   });
 
@@ -295,6 +371,158 @@ function writeReadableTasksTab_(stateObj) {
 
   if (oldLastRow > rows.length) {
     sh.getRange(rows.length + 1, 1, oldLastRow - rows.length, rows[0].length).clearContent();
+  }
+}
+
+/* ============================================================================
+ * GOOGLE CALENDAR: LECTURA, LISTADO Y ESCRITURA SIN DUPLICADOS
+ * ========================================================================== */
+
+function listWritableCalendars_() {
+  try {
+    const defaultCal = CalendarApp.getDefaultCalendar();
+    const defaultId = defaultCal ? defaultCal.getId() : '';
+    const allCals = CalendarApp.getAllCalendars();
+    const result = [];
+    const seen = {};
+
+    allCals.forEach(function (cal) {
+      const id = cal.getId();
+      if (!id || seen[id]) return;
+      const name = String(cal.getName() || id);
+      const lower = name.toLowerCase();
+      if (lower.indexOf('holiday') >= 0 || lower.indexOf('festivo') >= 0 || id.indexOf('#holiday@') >= 0) {
+        return;
+      }
+      seen[id] = true;
+      result.push({
+        id: id,
+        name: name,
+        isPrimary: id === defaultId,
+      });
+    });
+
+    return result;
+  } catch (e) {
+    return [];
+  }
+}
+
+function buildCalendarEventLink_(eventId, calId) {
+  if (!eventId || !calId) return '';
+  try {
+    const cleanEvId = String(eventId).replace(/@google\.com$/i, '');
+    const raw = cleanEvId + ' ' + String(calId);
+    const encoded = Utilities.base64EncodeWebSafe(Utilities.newBlob(raw).getBytes()).replace(/=+$/, '');
+    return 'https://www.google.com/calendar/event?eid=' + encoded;
+  } catch (e) {
+    return '';
+  }
+}
+
+function parseDateTimeInTz_(dateIso, hhmm) {
+  const parts = String(dateIso || '').split('-');
+  if (parts.length !== 3) return null;
+  const y = Number(parts[0]);
+  const m = Number(parts[1]) - 1;
+  const d = Number(parts[2]);
+  const tParts = String(hhmm || '09:00').split(':');
+  const hh = Number(tParts[0] || 9);
+  const mm = Number(tParts[1] || 0);
+  return new Date(y, m, d, hh, mm, 0, 0);
+}
+
+function parseCleanGuests_(rawGuests) {
+  if (!rawGuests) return [];
+  return String(rawGuests)
+    .split(/[,;\n]+/)
+    .map(function (s) {
+      return s.trim();
+    })
+    .filter(function (s) {
+      return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
+    });
+}
+
+function upsertCalendarEvent_(opts) {
+  try {
+    const requestedId = String(opts.calendarId || '').trim();
+    let cal = requestedId ? CalendarApp.getCalendarById(requestedId) : null;
+    if (!cal) {
+      cal = CalendarApp.getDefaultCalendar();
+    }
+    if (!cal) {
+      return { ok: false, error: 'No se encontró ningún calendario disponible.' };
+    }
+
+    const startDt = parseDateTimeInTz_(opts.date, opts.startTime || '09:00');
+    let endDt = parseDateTimeInTz_(opts.date, opts.endTime || '10:00');
+    if (!startDt || !endDt) {
+      return { ok: false, error: 'Fecha u horario inválido para Google Calendar.' };
+    }
+    if (endDt.getTime() <= startDt.getTime()) {
+      endDt = new Date(startDt.getTime() + 60 * 60 * 1000);
+    }
+
+    const prefix = opts.schoolName ? '[' + opts.schoolName + '] ' : '';
+    const rawTitle = String(opts.title || 'Sesión de trabajo').trim();
+    const fullTitle = rawTitle.indexOf('[') === 0 ? rawTitle : prefix + rawTitle;
+
+    const descLines = [];
+    if (opts.schoolName) descLines.push('🏫 Entidad: ' + opts.schoolName);
+    if (opts.projectName) descLines.push('📁 Proyecto: ' + opts.projectName);
+    if (opts.kind) descLines.push('🏷 Tipo: ' + opts.kind);
+    if (opts.responsible) descLines.push('👤 Responsable: ' + opts.responsible);
+    if (opts.notes) descLines.push('\n📋 Orden del día / Notas:\n' + String(opts.notes).trim());
+    if (opts.docUrl) descLines.push('\n📄 Documento / Acta: ' + opts.docUrl);
+    if (opts.ganttSheetUrl) descLines.push('📊 Hoja Gantt: ' + opts.ganttSheetUrl);
+    const description = descLines.join('\n');
+
+    const guests = parseCleanGuests_(opts.guests);
+    let event = null;
+    const existingId = String(opts.existingCalendarEventId || '').trim();
+    if (existingId) {
+      try {
+        event = cal.getEventById(existingId);
+      } catch (e) {
+        event = null;
+      }
+    }
+
+    if (event) {
+      event.setTitle(fullTitle);
+      event.setTime(startDt, endDt);
+      event.setDescription(description);
+      guests.forEach(function (email) {
+        try {
+          event.addGuest(email);
+        } catch (e) {
+          // Ignore duplicate or invalid guest gracefully
+        }
+      });
+    } else {
+      const createOpts = { description: description };
+      if (guests.length > 0) {
+        createOpts.guests = guests.join(',');
+        createOpts.sendInvites = true;
+      }
+      event = cal.createEvent(fullTitle, startDt, endDt, createOpts);
+    }
+
+    const eventId = event.getId();
+    const calId = cal.getId();
+    return {
+      ok: true,
+      eventId: eventId,
+      eventUrl: buildCalendarEventLink_(eventId, calId),
+      calendarId: calId,
+      calendarName: cal.getName(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: 'Error en Calendar: ' + (err && err.message ? err.message : String(err)),
+    };
   }
 }
 
@@ -358,6 +586,719 @@ function fetchLiveCalendarEvents_() {
   } catch (e) {
     return [];
   }
+}
+
+/* ============================================================================
+ * GOOGLE DRIVE / DOCS: CARPETAS Y DOCUMENTOS OPERATIVOS
+ * ========================================================================== */
+
+function extractDriveId_(url, kind) {
+  const s = String(url || '').trim();
+  if (!s) return '';
+  let m = null;
+  if (kind === 'sheet') {
+    m = /\/spreadsheets\/d\/([A-Za-z0-9_-]{10,})/.exec(s);
+  } else if (kind === 'folder') {
+    m = /\/folders\/([A-Za-z0-9_-]{10,})/.exec(s);
+  }
+  return m ? m[1] : '';
+}
+
+function getOrCreateRootFolder_(folderName) {
+  const iter = DriveApp.getFoldersByName(folderName);
+  if (iter.hasNext()) {
+    return iter.next();
+  }
+  return DriveApp.createFolder(folderName);
+}
+
+function resolveTargetDriveFolder_(driveFolderUrl, fallbackName) {
+  const folderId = extractDriveId_(driveFolderUrl, 'folder');
+  if (folderId) {
+    try {
+      return DriveApp.getFolderById(folderId);
+    } catch (e) {
+      // Fall back to default folder if folderId is inaccessible
+    }
+  }
+  return getOrCreateRootFolder_(fallbackName || 'PULSO_DOCS');
+}
+
+function createDriveDocument_(opts) {
+  try {
+    const folder = resolveTargetDriveFolder_(opts.driveFolderUrl, 'PULSO_DOCS');
+    const datePrefix = String(opts.date || Utilities.formatDate(new Date(), Session.getScriptTimeZone() || 'Europe/Madrid', 'yyyy-MM-dd'));
+    const template = String(opts.docTemplate || 'acta_reunion');
+    const prefixLabel = template === 'acta_reunion' ? 'Acta' : 'Doc';
+    const cleanSchool = String(opts.schoolName || 'General').replace(/[\\/:*?"<>|]/g, '').trim();
+    const cleanTitle = String(opts.title || 'Reunión').replace(/[\\/:*?"<>|]/g, '').trim();
+    const docTitle = datePrefix + '_' + prefixLabel + '_' + cleanSchool + '_' + cleanTitle;
+
+    const doc = DocumentApp.create(docTitle);
+    const body = doc.getBody();
+    body.clear();
+
+    const h1 = body.appendParagraph(
+      (template === 'acta_reunion' ? 'ORDEN DEL DÍA Y ACTA · ' : 'DOCUMENTO DE TRABAJO · ') +
+        cleanSchool
+    );
+    h1.setHeading(DocumentApp.ParagraphHeading.HEADING1);
+
+    body.appendParagraph('Sesión / Acción: ' + cleanTitle);
+    body.appendParagraph(
+      'Fecha: ' +
+        datePrefix +
+        (opts.startTime && opts.endTime ? ' · Horario: ' + opts.startTime + ' - ' + opts.endTime : '')
+    );
+    if (opts.projectName) {
+      body.appendParagraph('Proyecto / Área: ' + opts.projectName);
+    }
+    if (opts.responsible) {
+      body.appendParagraph('Responsable: ' + opts.responsible);
+    }
+    if (opts.ganttSheetUrl) {
+      body.appendParagraph('Hoja de control Gantt: ' + opts.ganttSheetUrl);
+    }
+
+    if (template === 'acta_reunion') {
+      body.appendParagraph('1. Orden del día y preparación').setHeading(DocumentApp.ParagraphHeading.HEADING2);
+      body.appendParagraph(String(opts.notes || '').trim() || '- Revisión del estado de proyectos en el Gantt\n- Prioridades inmediatas\n- Próximos pasos y responsables');
+
+      body.appendParagraph('2. Notas y puntos tratados').setHeading(DocumentApp.ParagraphHeading.HEADING2);
+      body.appendParagraph(' ');
+
+      body.appendParagraph('3. Acuerdos y próximos pasos (sincronizables con Gantt)').setHeading(DocumentApp.ParagraphHeading.HEADING2);
+      body.appendTable([
+        ['Acción / Entregable', 'Responsable', 'Fecha objetivo', 'Estado'],
+        ['', '', '', 'Pendiente'],
+        ['', '', '', 'Pendiente'],
+        ['', '', '', 'Pendiente'],
+      ]);
+    } else {
+      body.appendParagraph('1. Objetivo y alcance').setHeading(DocumentApp.ParagraphHeading.HEADING2);
+      body.appendParagraph(String(opts.notes || '').trim() || 'Describe aquí el objetivo del entregable.');
+
+      body.appendParagraph('2. Desarrollo').setHeading(DocumentApp.ParagraphHeading.HEADING2);
+      body.appendParagraph(' ');
+
+      body.appendParagraph('3. Revisión y entrega').setHeading(DocumentApp.ParagraphHeading.HEADING2);
+      body.appendParagraph('- Validado por: \n- Fecha de entrega: ');
+    }
+
+    doc.saveAndClose();
+
+    const file = DriveApp.getFileById(doc.getId());
+    file.moveTo(folder);
+
+    return {
+      ok: true,
+      docId: doc.getId(),
+      docUrl: doc.getUrl(),
+      docTitle: docTitle,
+      folderUrl: folder.getUrl(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: 'Error creando documento en Drive: ' + (err && err.message ? err.message : String(err)),
+    };
+  }
+}
+
+/* ============================================================================
+ * MODELO GANTT (PROYECTOS GANTT): LECTURA, ESCRITURA Y CLONADO DE PLANTILLA
+ * ========================================================================== */
+
+function formatCellDateIso_(val, tz) {
+  if (!val) return null;
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    return Utilities.formatDate(val, tz, 'yyyy-MM-dd');
+  }
+  const str = String(val).trim();
+  const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str);
+  if (iso) return str;
+  const es = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(str);
+  if (es) {
+    return es[3] + '-' + ('0' + es[2]).slice(-2) + '-' + ('0' + es[1]).slice(-2);
+  }
+  return null;
+}
+
+function formatCellTimeHhmm_(val, tz) {
+  if (!val) return null;
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    return Utilities.formatDate(val, tz, 'HH:mm');
+  }
+  const str = String(val).trim();
+  const m = /^(\d{1,2}):(\d{2})/.exec(str);
+  if (m) {
+    return ('0' + m[1]).slice(-2) + ':' + m[2];
+  }
+  return null;
+}
+
+function parseProgressPct_(val) {
+  if (typeof val === 'number' && !isNaN(val)) {
+    return val <= 1 ? Math.round(val * 100) : Math.round(val);
+  }
+  const num = Number(String(val || '0').replace('%', '').replace(',', '.').trim());
+  if (isNaN(num)) return 0;
+  return num <= 1 && String(val).indexOf('%') < 0 ? Math.round(num * 100) : Math.round(num);
+}
+
+function extractDocUrlFromText_(text) {
+  const m = /https:\/\/docs\.google\.com\/document\/d\/[A-Za-z0-9_-]+[^\s)]*/.exec(String(text || ''));
+  return m ? m[0] : null;
+}
+
+function readAllGanttSnapshotsFromLists_(lists) {
+  const out = [];
+  (lists || []).forEach(function (list) {
+    if (!list || !list.ganttSheetUrl || list.isArchived) return;
+    out.push(readGanttSheetSnapshot_(String(list.id), String(list.ganttSheetUrl)));
+  });
+  return out;
+}
+
+function readGanttSheetSnapshot_(listId, sheetUrl) {
+  const sheetId = extractDriveId_(sheetUrl, 'sheet');
+  if (!sheetId) {
+    return {
+      listId: listId,
+      sheetId: '',
+      sheetUrl: sheetUrl,
+      projects: [],
+      responsibles: [],
+      tasks: [],
+      error: 'URL de Hoja Gantt inválida.',
+    };
+  }
+  try {
+    const ss = SpreadsheetApp.openById(sheetId);
+    const shTareas = ss.getSheetByName('TAREAS');
+    if (!shTareas) {
+      return {
+        listId: listId,
+        sheetId: sheetId,
+        sheetUrl: ss.getUrl(),
+        projects: [],
+        responsibles: [],
+        tasks: [],
+        error: 'La hoja no contiene pestaña TAREAS.',
+      };
+    }
+
+    const tz = ss.getSpreadsheetTimeZone() || 'Europe/Madrid';
+    const maxCols = Math.min(22, Math.max(14, shTareas.getMaxColumns()));
+    const totalRows = GANTT_LAST_ROW - GANTT_FIRST_ROW + 1;
+    const values = shTareas.getRange(GANTT_FIRST_ROW, 1, totalRows, maxCols).getValues();
+
+    const tasks = [];
+    const projSet = {};
+    const respSet = {};
+
+    for (let i = 0; i < values.length; i += 1) {
+      const row = values[i];
+      const title = String(row[2] || '').trim();
+      if (!title) continue;
+      const rowIndex = GANTT_FIRST_ROW + i;
+      const ganttTaskId =
+        String(row[0] || '').trim() || 'T-' + ('000' + (rowIndex - 4)).slice(-3);
+      const project = String(row[1] || '').trim();
+      const responsible = String(row[3] || '').trim();
+      const status = String(row[4] || 'No iniciada').trim();
+      const priority = String(row[5] || 'Media').trim();
+      const days = Math.max(1, parseInt(row[6], 10) || 1);
+      const startDate = formatCellDateIso_(row[7], tz);
+      const startTime = formatCellTimeHhmm_(row[8], tz);
+      const dueDate = formatCellDateIso_(row[9], tz) || startDate;
+      const endTime = formatCellTimeHhmm_(row[10], tz);
+      const progressPct = parseProgressPct_(row[11]);
+      const calendarEventId = maxCols >= 16 ? String(row[15] || '').trim() || null : null;
+      const calendarEventUrl = maxCols >= 17 ? String(row[16] || '').trim() || null : null;
+      const phase = maxCols >= 18 ? String(row[17] || '').trim() : '';
+      const type = maxCols >= 19 ? String(row[18] || '').trim() : '';
+      const notes = maxCols >= 20 ? String(row[19] || '').trim() : '';
+
+      if (project) projSet[project] = true;
+      if (responsible) respSet[responsible] = true;
+
+      tasks.push({
+        ganttTaskId: ganttTaskId,
+        rowIndex: rowIndex,
+        project: project,
+        title: title,
+        responsible: responsible,
+        status: status,
+        priority: priority,
+        days: days,
+        startDate: startDate,
+        dueDate: dueDate,
+        startTime: startTime,
+        endTime: endTime,
+        progressPct: progressPct,
+        phase: phase,
+        type: type,
+        notes: notes,
+        calendarEventId: calendarEventId,
+        calendarEventUrl: calendarEventUrl,
+        docUrl: extractDocUrlFromText_(notes),
+      });
+    }
+
+    // Read LISTAS!I5:J100 and EQUIPO!B5:B60 for dropdown suggestions
+    const shListas = ss.getSheetByName('LISTAS');
+    if (shListas) {
+      const listaVals = shListas.getRange(5, 9, 96, 2).getValues();
+      listaVals.forEach(function (r) {
+        const p = String(r[0] || '').trim();
+        const resp = String(r[1] || '').trim();
+        if (p) projSet[p] = true;
+        if (resp) respSet[resp] = true;
+      });
+    }
+    const shEquipo = ss.getSheetByName('EQUIPO');
+    if (shEquipo && shEquipo.getLastRow() >= 5) {
+      const eqVals = shEquipo.getRange(5, 2, Math.min(55, shEquipo.getLastRow() - 4), 1).getValues();
+      eqVals.forEach(function (r) {
+        const name = String(r[0] || '').trim();
+        if (name) respSet[name] = true;
+      });
+    }
+
+    return {
+      listId: listId,
+      sheetId: sheetId,
+      sheetUrl: ss.getUrl(),
+      projects: Object.keys(projSet),
+      responsibles: Object.keys(respSet),
+      tasks: tasks,
+    };
+  } catch (err) {
+    return {
+      listId: listId,
+      sheetId: sheetId,
+      sheetUrl: sheetUrl,
+      projects: [],
+      responsibles: [],
+      tasks: [],
+      error: 'No se pudo leer el Gantt: ' + (err && err.message ? err.message : String(err)),
+    };
+  }
+}
+
+function getFormulaArgSeparator_(ss) {
+  const locale = String(ss.getSpreadsheetLocale() || 'es_ES').toLowerCase();
+  return locale.indexOf('en') === 0 ? ',' : ';';
+}
+
+function buildGanttRowValues_(rowNum, sep, item, numCols) {
+  const fId = '=IF(C' + rowNum + '=""' + sep + '""' + sep + '"T-"&TEXT(ROW()-4' + sep + '"000"))';
+  const fVenc =
+    '=IF(OR(H' +
+    rowNum +
+    '=""' +
+    sep +
+    'G' +
+    rowNum +
+    '="")' +
+    sep +
+    '""' +
+    sep +
+    'WORKDAY.INTL(H' +
+    rowNum +
+    '-1' +
+    sep +
+    'MAX(1' +
+    sep +
+    'G' +
+    rowNum +
+    ')' +
+    sep +
+    '1' +
+    sep +
+    'LISTAS!$O$5:$O$100))';
+  const fEstCal =
+    '=IF(C' +
+    rowNum +
+    '=""' +
+    sep +
+    '""' +
+    sep +
+    'IF(N' +
+    rowNum +
+    '<>"Sí"' +
+    sep +
+    '"No solicitado"' +
+    sep +
+    'IF(OR(H' +
+    rowNum +
+    '=""' +
+    sep +
+    'J' +
+    rowNum +
+    '="")' +
+    sep +
+    '"Revisar fechas"' +
+    sep +
+    'IF(P' +
+    rowNum +
+    '<>""' +
+    sep +
+    '"Sincronizado"' +
+    sep +
+    '"Pendiente"))))';
+
+  const startDateObj = parseDateTimeInTz_(item.startDate, '00:00') || new Date();
+  const status = String(item.status || 'En curso');
+  let progDecimal = Number(item.progressPct || 0) / 100;
+  if (status === 'Completada') progDecimal = 1;
+  if (progDecimal < 0) progDecimal = 0;
+  if (progDecimal > 1) progDecimal = 1;
+
+  const fullRow = [
+    fId,
+    String(item.project || 'Todos los proyectos').trim(),
+    String(item.title || '').trim(),
+    String(item.responsible || 'Julián de La Fuente').trim(),
+    status,
+    String(item.priority || 'Media').trim(),
+    Math.max(1, parseInt(item.days, 10) || 1),
+    startDateObj,
+    String(item.startTime || '').trim(),
+    fVenc,
+    String(item.endTime || '').trim(),
+    progDecimal,
+    String(item.dependency || '').trim(),
+    item.syncCalendar ? 'Sí' : 'No',
+    fEstCal,
+    String(item.calendarEventId || '').trim(),
+    String(item.calendarEventUrl || '').trim(),
+    String(item.phase || 'Ejecución').trim(),
+    String(item.type || 'Tarea').trim(),
+    String(item.notes || '').trim(),
+    String(item.alcanceCalendar || 'Solo mío').trim(),
+    String(item.guests || '').trim(),
+  ];
+
+  return fullRow.slice(0, numCols);
+}
+
+function upsertRowsInGanttSheet_(sheetUrl, items) {
+  const sheetId = extractDriveId_(sheetUrl, 'sheet');
+  if (!sheetId) {
+    return { ok: false, error: 'URL de Hoja Gantt inválida.' };
+  }
+  try {
+    const ss = SpreadsheetApp.openById(sheetId);
+    const shTareas = ss.getSheetByName('TAREAS');
+    if (!shTareas) {
+      return { ok: false, error: 'La hoja destino no tiene pestaña TAREAS.' };
+    }
+
+    const sep = getFormulaArgSeparator_(ss);
+    const numCols = Math.min(22, Math.max(20, shTareas.getMaxColumns()));
+    const totalRows = GANTT_LAST_ROW - GANTT_FIRST_ROW + 1;
+    const existingGrid = shTareas.getRange(GANTT_FIRST_ROW, 1, totalRows, 3).getValues();
+
+    const idToRow = {};
+    const occupied = {};
+    for (let i = 0; i < existingGrid.length; i += 1) {
+      const rNum = GANTT_FIRST_ROW + i;
+      const existingId = String(existingGrid[i][0] || '').trim();
+      const existingTitle = String(existingGrid[i][2] || '').trim();
+      if (existingTitle) {
+        occupied[rNum] = true;
+        if (existingId) {
+          idToRow[existingId] = rNum;
+        }
+      }
+    }
+
+    const findNextFreeRow = function () {
+      for (let r = GANTT_FIRST_ROW; r <= GANTT_LAST_ROW; r += 1) {
+        if (!occupied[r]) {
+          occupied[r] = true;
+          return r;
+        }
+      }
+      return -1;
+    };
+
+    const rowsAdded = [];
+    (items || []).forEach(function (item) {
+      if (!item || !String(item.title || '').trim()) return;
+      let targetRow = -1;
+      if (item.ganttTaskId && idToRow[item.ganttTaskId]) {
+        targetRow = idToRow[item.ganttTaskId];
+      } else if (
+        item.ganttRowIndex &&
+        Number(item.ganttRowIndex) >= GANTT_FIRST_ROW &&
+        Number(item.ganttRowIndex) <= GANTT_LAST_ROW
+      ) {
+        targetRow = Number(item.ganttRowIndex);
+        occupied[targetRow] = true;
+      } else {
+        targetRow = findNextFreeRow();
+      }
+      if (targetRow === -1) {
+        throw new Error('La hoja TAREAS alcanzó el límite de 200 filas.');
+      }
+
+      const rowVals = buildGanttRowValues_(targetRow, sep, item, numCols);
+      shTareas.getRange(targetRow, 1, 1, numCols).setValues([rowVals]);
+      shTareas.getRange(targetRow, 7).setNumberFormat('0');
+      shTareas.getRange(targetRow, 8).setNumberFormat('dd/mm/yyyy');
+      shTareas.getRange(targetRow, 10).setNumberFormat('dd/mm/yyyy');
+      shTareas.getRange(targetRow, 12).setNumberFormat('0%');
+
+      const computedId = 'T-' + ('000' + (targetRow - 4)).slice(-3);
+      rowsAdded.push({
+        ganttTaskId: computedId,
+        rowIndex: targetRow,
+        title: String(item.title).trim(),
+      });
+    });
+
+    SpreadsheetApp.flush();
+
+    return {
+      ok: true,
+      sheetId: sheetId,
+      sheetUrl: ss.getUrl(),
+      rowsAdded: rowsAdded,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: 'Error escribiendo en Hoja Gantt: ' + (err && err.message ? err.message : String(err)),
+    };
+  }
+}
+
+function provisionSchoolGantt_(req) {
+  const props = PropertiesService.getScriptProperties();
+  const templateId =
+    String(props.getProperty(MASTER_GANTT_ID_PROP) || '').trim() || DEFAULT_MASTER_GANTT_ID;
+  const projectName = String(req.name || '').trim();
+  if (!projectName) {
+    return { ok: false, error: 'Indica el nombre del colegio o empresa.' };
+  }
+
+  const folder = resolveTargetDriveFolder_(req.driveFolderUrl, 'PULSO_GANTT');
+  const tz = Session.getScriptTimeZone() || 'Europe/Madrid';
+  const ymd = Utilities.formatDate(new Date(), tz, 'yyyyMMdd');
+  const cleanName = projectName.replace(/[\\/:*?"<>|]/g, '').trim();
+  const fileName = ymd + '_PROYECTOS GANTT_' + cleanName.toUpperCase();
+
+  const templateFile = DriveApp.getFileById(templateId);
+  const copyFile = templateFile.makeCopy(fileName, folder);
+  const ss = SpreadsheetApp.openById(copyFile.getId());
+  const shTareas = ss.getSheetByName('TAREAS');
+  if (shTareas) {
+    shTareas.getRange('A1').setValue('GESTIÓN DE TAREAS Y PROYECTOS · ' + cleanName.toUpperCase());
+    shTareas.getRange('B2').setValue(cleanName.toUpperCase());
+  }
+
+  return {
+    ok: true,
+    sheetId: copyFile.getId(),
+    sheetUrl: ss.getUrl(),
+    sheetName: fileName,
+    folderUrl: folder.getUrl(),
+    syncedAt: new Date().toISOString(),
+  };
+}
+
+/* ============================================================================
+ * ORQUESTADOR DE FLUJO OPERATIVO (DOC + CALENDAR + GANTT)
+ * ========================================================================== */
+
+function executeOperationalWorkflow_(wf) {
+  let docRes = { ok: true, skipped: true };
+  if (wf.createDoc) {
+    docRes = createDriveDocument_({
+      schoolName: wf.schoolName,
+      projectName: wf.projectName,
+      title: wf.title,
+      date: wf.date,
+      startTime: wf.startTime,
+      endTime: wf.endTime,
+      responsible: wf.responsible,
+      notes: wf.notes,
+      driveFolderUrl: wf.driveFolderUrl,
+      ganttSheetUrl: wf.ganttSheetUrl,
+      docTemplate: wf.docTemplate || 'acta_reunion',
+    });
+  }
+
+  let calRes = { ok: true, skipped: true };
+  if (wf.createCalendarEvent) {
+    calRes = upsertCalendarEvent_({
+      schoolName: wf.schoolName,
+      projectName: wf.projectName,
+      title: wf.title,
+      kind: wf.kind || 'Reunión',
+      date: wf.date,
+      startTime: wf.startTime,
+      endTime: wf.endTime,
+      responsible: wf.responsible,
+      notes: wf.notes,
+      docUrl: docRes.ok && docRes.docUrl ? docRes.docUrl : '',
+      ganttSheetUrl: wf.ganttSheetUrl,
+      calendarId: wf.calendarId,
+      guests: wf.guests,
+      existingCalendarEventId: wf.existingCalendarEventId,
+    });
+  }
+
+  let ganttRes = { ok: true, skipped: true };
+  if (wf.pushToGantt && wf.ganttSheetUrl) {
+    const notesWithDoc = [
+      String(wf.notes || '').trim(),
+      docRes.ok && docRes.docUrl ? 'Documento: ' + docRes.docUrl : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const rowsToWrite = [
+      {
+        project: wf.projectName || 'Todos los proyectos',
+        title: wf.title,
+        responsible: wf.responsible || 'Julián de La Fuente',
+        status: 'En curso',
+        priority: wf.priority || 'Alta',
+        days: wf.days || 1,
+        startDate: wf.date,
+        startTime: wf.startTime || '',
+        endTime: wf.endTime || '',
+        progressPct: 0,
+        phase: wf.phase || 'Ejecución',
+        type: wf.kind || 'Reunión',
+        notes: notesWithDoc,
+        syncCalendar: Boolean(wf.createCalendarEvent),
+        calendarEventId: calRes.ok && calRes.eventId ? calRes.eventId : '',
+        calendarEventUrl: calRes.ok && calRes.eventUrl ? calRes.eventUrl : '',
+        guests: wf.guests || '',
+      },
+    ];
+
+    if (Array.isArray(wf.extraGanttTasks)) {
+      wf.extraGanttTasks.forEach(function (extra) {
+        if (!extra || !String(extra.title || '').trim()) return;
+        rowsToWrite.push({
+          project: extra.project || wf.projectName || 'Todos los proyectos',
+          title: extra.title,
+          responsible: extra.responsible || wf.responsible || 'Julián de La Fuente',
+          status: 'No iniciada',
+          priority: extra.priority || 'Media',
+          days: extra.days || 1,
+          startDate: extra.startDate || wf.date,
+          startTime: '',
+          endTime: '',
+          progressPct: 0,
+          phase: extra.phase || 'Seguimiento',
+          type: extra.type || 'Tarea',
+          notes: extra.notes || (docRes.ok && docRes.docUrl ? 'Origen: ' + docRes.docUrl : ''),
+          syncCalendar: false,
+          calendarEventId: '',
+          calendarEventUrl: '',
+          guests: '',
+        });
+      });
+    }
+
+    ganttRes = upsertRowsInGanttSheet_(wf.ganttSheetUrl, rowsToWrite);
+  }
+
+  return {
+    doc: docRes,
+    calendar: calRes,
+    gantt: ganttRes,
+  };
+}
+
+function handleUpsertGanttTask_(req) {
+  let docRes = { ok: true, skipped: true };
+  if (req.createDoc) {
+    docRes = createDriveDocument_({
+      schoolName: req.schoolName,
+      projectName: req.project,
+      title: req.title,
+      date: req.startDate,
+      startTime: req.startTime,
+      endTime: req.endTime,
+      responsible: req.responsible,
+      notes: req.notes,
+      driveFolderUrl: req.driveFolderUrl,
+      ganttSheetUrl: req.ganttSheetUrl,
+      docTemplate: req.docTemplate || 'documento_trabajo',
+    });
+  }
+
+  let calRes = { ok: true, skipped: true };
+  if (req.syncCalendar && req.startDate) {
+    calRes = upsertCalendarEvent_({
+      schoolName: req.schoolName,
+      projectName: req.project,
+      title: req.title,
+      kind: req.type || 'Tarea',
+      date: req.startDate,
+      startTime: req.startTime || '09:00',
+      endTime: req.endTime || '10:00',
+      responsible: req.responsible,
+      notes: req.notes,
+      docUrl: docRes.ok && docRes.docUrl ? docRes.docUrl : '',
+      ganttSheetUrl: req.ganttSheetUrl,
+      calendarId: req.calendarId,
+      guests: '',
+      existingCalendarEventId: req.existingCalendarEventId || '',
+    });
+  }
+
+  let ganttRes = { ok: true, skipped: true };
+  if (req.ganttSheetUrl) {
+    const mergedNotes = [
+      String(req.notes || '').trim(),
+      docRes.ok && docRes.docUrl && String(req.notes || '').indexOf(docRes.docUrl) < 0
+        ? 'Documento: ' + docRes.docUrl
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    ganttRes = upsertRowsInGanttSheet_(req.ganttSheetUrl, [
+      {
+        ganttTaskId: req.ganttTaskId || '',
+        ganttRowIndex: req.ganttRowIndex || null,
+        project: req.project || 'Todos los proyectos',
+        title: req.title,
+        responsible: req.responsible || 'Julián de La Fuente',
+        status: req.status || 'En curso',
+        priority: req.priority || 'Media',
+        days: req.days || 1,
+        startDate: req.startDate,
+        startTime: req.startTime || '',
+        endTime: req.endTime || '',
+        progressPct: req.progressPct || 0,
+        phase: req.phase || 'Ejecución',
+        type: req.type || 'Tarea',
+        notes: mergedNotes,
+        syncCalendar: Boolean(req.syncCalendar || calRes.eventId),
+        calendarEventId:
+          calRes.ok && calRes.eventId
+            ? calRes.eventId
+            : String(req.existingCalendarEventId || ''),
+        calendarEventUrl: calRes.ok && calRes.eventUrl ? calRes.eventUrl : '',
+      },
+    ]);
+  }
+
+  return {
+    gantt: ganttRes,
+    calendar: calRes,
+    doc: docRes,
+  };
 }
 
 function jsonOut_(obj) {
