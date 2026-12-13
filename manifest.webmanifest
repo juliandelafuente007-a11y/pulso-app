@@ -4,8 +4,8 @@
   "description": "Gestión diaria por bloques y cronograma de colegios en todos tus dispositivos.",
   "start_url": "./",
   "display": "standalone",
-  "background_color": "#faf9f6",
-  "theme_color": "#0d6852",
+  "background_color": "#fafafa",
+  "theme_color": "#2563eb",
   "lang": "es",
   "icons": [
     {
