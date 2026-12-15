@@ -35,7 +35,7 @@ function doGet() {
   return jsonOut_({
     ok: true,
     service: 'Pulso Torre de Control Multi-Gantt',
-    version: '2.0.0',
+    version: '2.1.0',
     hint: 'Conecta desde la aplicación Pulso usando tu clave secreta.',
   });
 }
@@ -171,6 +171,21 @@ function doPost(e) {
       const req = payload.project || {};
       const provisioned = provisionSchoolGantt_(req);
       return jsonOut_(provisioned);
+    }
+
+    if (action === 'moveCalendarEvent') {
+      const req = payload.event || {};
+      const moved = moveCalendarEvent_(req);
+      if (!moved.ok) {
+        return jsonOut_(moved);
+      }
+      return jsonOut_({
+        ok: true,
+        eventId: moved.eventId,
+        calendarId: moved.calendarId,
+        liveEvents: fetchLiveCalendarEvents_(),
+        syncedAt: new Date().toISOString(),
+      });
     }
 
     return jsonOut_({ ok: false, error: 'Acción no reconocida: ' + action });
@@ -489,6 +504,26 @@ function upsertCalendarEvent_(opts) {
       }
     }
 
+    // Idempotent duplicate guard: reuse existing event with identical title and slot
+    if (!event) {
+      try {
+        const normTarget = fullTitle.toLowerCase().replace(/\s+/g, ' ').trim();
+        const sameSlotEvents = cal.getEvents(startDt, endDt);
+        for (let idx = 0; idx < sameSlotEvents.length; idx += 1) {
+          const cand = sameSlotEvents[idx];
+          const candTitle = String(cand.getTitle() || '').toLowerCase().replace(/\s+/g, ' ').trim();
+          const startDiff = Math.abs(cand.getStartTime().getTime() - startDt.getTime());
+          const endDiff = Math.abs(cand.getEndTime().getTime() - endDt.getTime());
+          if (candTitle === normTarget && startDiff < 60000 && endDiff < 60000) {
+            event = cand;
+            break;
+          }
+        }
+      } catch (e) {
+        // Proceed with creation if lookup fails
+      }
+    }
+
     if (event) {
       event.setTitle(fullTitle);
       event.setTime(startDt, endDt);
@@ -526,6 +561,95 @@ function upsertCalendarEvent_(opts) {
   }
 }
 
+function moveCalendarEvent_(req) {
+  try {
+    const nextDate = String(req.date || '').trim();
+    const originalDate = String(req.originalDate || nextDate).trim();
+    const startTime = String(req.startTime || '').trim();
+    const endTime = String(req.endTime || '').trim();
+    const targetTitle = String(req.title || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const requestedCalId = String(req.calendarId || '').trim();
+
+    let rawEventId = String(req.rawEventId || '').trim();
+    if (!rawEventId) {
+      const composite = String(req.eventId || '').trim();
+      const withoutPrefix = composite.indexOf('gcal-') === 0 ? composite.slice(5) : composite;
+      rawEventId = withoutPrefix.replace(/-\d{4}-\d{2}-\d{2}$/, '');
+    }
+
+    const startDt = parseDateTimeInTz_(nextDate, startTime);
+    const endDt = parseDateTimeInTz_(nextDate, endTime);
+    if (!startDt || !endDt || endDt.getTime() <= startDt.getTime()) {
+      return { ok: false, error: 'Horario destino inválido.' };
+    }
+
+    const calendarsToTry = [];
+    if (requestedCalId) {
+      const directCal = CalendarApp.getCalendarById(requestedCalId);
+      if (directCal) calendarsToTry.push(directCal);
+    }
+    const allCals = CalendarApp.getAllCalendars();
+    allCals.forEach(function (c) {
+      if (!requestedCalId || c.getId() !== requestedCalId) {
+        calendarsToTry.push(c);
+      }
+    });
+
+    const origDayStart = parseDateTimeInTz_(originalDate, '00:00');
+    const origDayEnd = parseDateTimeInTz_(originalDate, '23:59');
+
+    for (let i = 0; i < calendarsToTry.length; i += 1) {
+      const cal = calendarsToTry[i];
+      let ev = null;
+      if (rawEventId) {
+        try {
+          ev = cal.getEventById(rawEventId);
+        } catch (e) {
+          ev = null;
+        }
+      }
+      if (!ev && origDayStart && origDayEnd) {
+        try {
+          const dayEvs = cal.getEvents(origDayStart, origDayEnd);
+          for (let j = 0; j < dayEvs.length; j += 1) {
+            const cand = dayEvs[j];
+            const candId = String(cand.getId() || '');
+            const candTitle = String(cand.getTitle() || '').trim().toLowerCase().replace(/\s+/g, ' ');
+            if (
+              (rawEventId && candId === rawEventId) ||
+              (targetTitle && candTitle === targetTitle)
+            ) {
+              ev = cand;
+              break;
+            }
+          }
+        } catch (e) {
+          ev = null;
+        }
+      }
+
+      if (ev) {
+        ev.setTime(startDt, endDt);
+        return {
+          ok: true,
+          eventId: ev.getId(),
+          calendarId: cal.getId(),
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      error: 'No se encontró el evento en tus calendarios editables de Google Calendar.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: 'Error moviendo evento en Calendar: ' + (err && err.message ? err.message : String(err)),
+    };
+  }
+}
+
 function fetchLiveCalendarEvents_() {
   try {
     const now = new Date();
@@ -544,6 +668,7 @@ function fetchLiveCalendarEvents_() {
       const isCrece =
         calName.indexOf('crece') >= 0 || calName.indexOf('delafuente') >= 0;
       const source = isCrece ? 'crece-edu' : 'gmail-personal';
+      const calId = cal.getId();
 
       let events = [];
       try {
@@ -557,22 +682,27 @@ function fetchLiveCalendarEvents_() {
         if (!title || title.indexOf('🎯 [FOCO]') === 0) {
           return;
         }
+        const isAllDay = ev.isAllDayEvent();
         const startDt = ev.getStartTime();
         const endDt = ev.getEndTime();
         const dateIso = Utilities.formatDate(startDt, tz, 'yyyy-MM-dd');
-        const startTime = ev.isAllDayEvent()
+        const startTime = isAllDay
           ? '09:00'
           : Utilities.formatDate(startDt, tz, 'HH:mm');
-        const rawEnd = ev.isAllDayEvent()
+        const rawEnd = isAllDay
           ? '10:00'
           : Utilities.formatDate(endDt, tz, 'HH:mm');
         const endTime = rawEnd > startTime ? rawEnd : '23:59';
-        const id = 'gcal-' + ev.getId() + '-' + dateIso;
+        const rawEventId = ev.getId();
+        const id = 'gcal-' + rawEventId + '-' + dateIso;
         if (seen[id]) return;
         seen[id] = true;
 
         result.push({
           id: id,
+          rawEventId: rawEventId,
+          calendarId: calId,
+          isAllDay: isAllDay,
           title: title,
           source: source,
           date: dateIso,
