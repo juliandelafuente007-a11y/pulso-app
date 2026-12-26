@@ -35,7 +35,7 @@ function doGet() {
   return jsonOut_({
     ok: true,
     service: 'Pulso Torre de Control Multi-Gantt',
-    version: '2.1.0',
+    version: '2.3.0',
     hint: 'Conecta desde la aplicación Pulso usando tu clave secreta.',
   });
 }
@@ -183,6 +183,38 @@ function doPost(e) {
         ok: true,
         eventId: moved.eventId,
         calendarId: moved.calendarId,
+        liveEvents: fetchLiveCalendarEvents_(),
+        syncedAt: new Date().toISOString(),
+      });
+    }
+
+    if (action === 'syncGoogleTasks') {
+      return jsonOut_(syncGoogleTasksWithPulso_(payload));
+    }
+
+    // Captura rápida: crea (o reutiliza, si ya existe título + tramo) un evento
+    // de Google Calendar sin tocar Hojas Gantt, Docs ni tareas adicionales.
+    if (action === 'createCalendarEvent') {
+      const req = payload.event || {};
+      const created = upsertCalendarEvent_({
+        title: req.title,
+        date: req.date,
+        startTime: req.startTime,
+        endTime: req.endTime,
+        allDay: Boolean(req.allDay),
+        calendarId: req.calendarId || '',
+        kind: req.kind || '',
+        notes: req.notes || '',
+      });
+      if (!created || !created.ok) {
+        return jsonOut_(created || { ok: false, error: 'No se pudo crear el evento.' });
+      }
+      return jsonOut_({
+        ok: true,
+        eventId: created.eventId,
+        eventUrl: created.eventUrl,
+        calendarId: created.calendarId,
+        calendarName: created.calendarName,
         liveEvents: fetchLiveCalendarEvents_(),
         syncedAt: new Date().toISOString(),
       });
@@ -478,6 +510,7 @@ function upsertCalendarEvent_(opts) {
     if (endDt.getTime() <= startDt.getTime()) {
       endDt = new Date(startDt.getTime() + 60 * 60 * 1000);
     }
+    const allDay = Boolean(opts.allDay);
 
     const prefix = opts.schoolName ? '[' + opts.schoolName + '] ' : '';
     const rawTitle = String(opts.title || 'Sesión de trabajo').trim();
@@ -508,10 +541,25 @@ function upsertCalendarEvent_(opts) {
     if (!event) {
       try {
         const normTarget = fullTitle.toLowerCase().replace(/\s+/g, ' ').trim();
-        const sameSlotEvents = cal.getEvents(startDt, endDt);
+        const searchStart = allDay ? parseDateTimeInTz_(opts.date, '00:00') : startDt;
+        const searchEnd = allDay
+          ? new Date(searchStart.getTime() + 24 * 60 * 60 * 1000)
+          : endDt;
+        const searchTz = Session.getScriptTimeZone() || 'Europe/Madrid';
+        const sameSlotEvents = cal.getEvents(searchStart, searchEnd);
         for (let idx = 0; idx < sameSlotEvents.length; idx += 1) {
           const cand = sameSlotEvents[idx];
           const candTitle = String(cand.getTitle() || '').toLowerCase().replace(/\s+/g, ' ').trim();
+          if (allDay) {
+            const candDate = Utilities.formatDate(
+              cand.getStartTime(), searchTz, 'yyyy-MM-dd'
+            );
+            if (cand.isAllDayEvent() && candTitle === normTarget && candDate === opts.date) {
+              event = cand;
+              break;
+            }
+            continue;
+          }
           const startDiff = Math.abs(cand.getStartTime().getTime() - startDt.getTime());
           const endDiff = Math.abs(cand.getEndTime().getTime() - endDt.getTime());
           if (candTitle === normTarget && startDiff < 60000 && endDiff < 60000) {
@@ -526,7 +574,15 @@ function upsertCalendarEvent_(opts) {
 
     if (event) {
       event.setTitle(fullTitle);
-      event.setTime(startDt, endDt);
+      if (allDay) {
+        try {
+          event.setAllDayDate(startDt);
+        } catch (e) {
+          event.setTime(startDt, endDt);
+        }
+      } else {
+        event.setTime(startDt, endDt);
+      }
       event.setDescription(description);
       guests.forEach(function (email) {
         try {
@@ -541,7 +597,9 @@ function upsertCalendarEvent_(opts) {
         createOpts.guests = guests.join(',');
         createOpts.sendInvites = true;
       }
-      event = cal.createEvent(fullTitle, startDt, endDt, createOpts);
+      event = allDay
+        ? cal.createAllDayEvent(fullTitle, startDt, createOpts)
+        : cal.createEvent(fullTitle, startDt, endDt, createOpts);
     }
 
     const eventId = event.getId();
@@ -715,6 +773,238 @@ function fetchLiveCalendarEvents_() {
     return result;
   } catch (e) {
     return [];
+  }
+}
+
+/* ============================================================================
+ * GOOGLE TASKS: SINCRONIZACIÓN BIDIRECCIONAL (servicio avanzado "Tasks")
+ * Activa en el editor: Servicios (+) → Google Tasks API → Añadir.
+ * ========================================================================== */
+
+function googleTasksReady_() {
+  try {
+    return typeof Tasks !== 'undefined' && !!Tasks.Tasklists && !!Tasks.Tasks;
+  } catch (e) {
+    return false;
+  }
+}
+
+function toMillis_(value) {
+  const t = Date.parse(String(value || ''));
+  return isNaN(t) ? 0 : t;
+}
+
+function buildGoogleTasksSnapshot_() {
+  const lists = [];
+  let listToken = '';
+  for (let guard = 0; guard < 100; guard += 1) {
+    const opts = { maxResults: 100 };
+    if (listToken) opts.pageToken = listToken;
+    const res = Tasks.Tasklists.list(opts);
+    const items = (res && res.items) || [];
+    items.forEach(function (l) {
+      const id = String((l && l.id) || '');
+      if (id) lists.push({ id: id, title: String((l && l.title) || '') });
+    });
+    listToken = String((res && res.nextPageToken) || '');
+    if (!listToken) break;
+  }
+
+  const tasks = [];
+  lists.forEach(function (list) {
+    let taskToken = '';
+    for (let guard = 0; guard < 200; guard += 1) {
+      const opts = { maxResults: 100, showCompleted: true, showHidden: true };
+      if (taskToken) opts.pageToken = taskToken;
+      const res = Tasks.Tasks.list(list.id, opts);
+      const items = (res && res.items) || [];
+      items.forEach(function (t) {
+        if (!t || t.deleted || !t.id) return;
+        let dueDate = '';
+        if (t.due) dueDate = String(t.due).slice(0, 10);
+        tasks.push({
+          id: String(t.id),
+          listId: list.id,
+          title: String(t.title || ''),
+          notes: String(t.notes || ''),
+          dueDate: dueDate,
+          completed: t.status === 'completed',
+          updatedAt: String(t.updated || t.completed || '')
+        });
+      });
+      taskToken = String((res && res.nextPageToken) || '');
+      if (!taskToken) break;
+    }
+  });
+  return { lists: lists, tasks: tasks };
+}
+
+function ensurePulsoTaskList_(lists) {
+  for (let i = 0; i < lists.length; i += 1) {
+    if (String(lists[i].title || '').trim().toLowerCase() === 'pulso') return lists[i].id;
+  }
+  const created = Tasks.Tasklists.insert({ title: 'Pulso' });
+  const id = String(created.id || '');
+  lists.push({ id: id, title: 'Pulso' });
+  return id;
+}
+
+function syncGoogleTasksWithPulso_(payload) {
+  if (!googleTasksReady_()) {
+    return {
+      ok: false,
+      available: false,
+      error: 'Google Tasks no está activado. En Apps Script: Servicios (+) → Google Tasks API → Añadir; luego guarda e implementa una nueva versión.'
+    };
+  }
+
+  try {
+    const snapshotBefore = buildGoogleTasksSnapshot_();
+    const listTitleById = {};
+    snapshotBefore.lists.forEach(function (l) { listTitleById[l.id] = l.title; });
+    const byGoogleId = {};
+    snapshotBefore.tasks.forEach(function (t) { byGoogleId[t.id] = t; });
+
+    const localTasks = Array.isArray(payload.tasks) ? payload.tasks : [];
+    const errors = [];
+    const links = [];
+    let created = 0;
+    let updated = 0;
+    let skipped = 0;
+    let deleted = 0;
+
+    // 1) Tareas ya enlazadas: la que haya cambiado más recientemente manda.
+    localTasks.forEach(function (lt) {
+      if (!lt || !lt.localId) return;
+      const gtId = lt.googleTaskId ? String(lt.googleTaskId) : '';
+      if (!gtId) return;
+      const remote = byGoogleId[gtId];
+      if (!remote) return; // ya no existe en Google Tasks: no resucitar
+
+      if (toMillis_(remote.updatedAt) > toMillis_(lt.updatedAt)) {
+        skipped += 1;
+        return;
+      }
+
+      const localTitle = String(lt.title || '').slice(0, 1024);
+      const localNotes = String(lt.notes || '');
+      const localDue = lt.dueDate ? String(lt.dueDate) : '';
+      const localCompleted = Boolean(lt.completed);
+      const unchanged =
+        localTitle === remote.title &&
+        localNotes === remote.notes &&
+        localDue === (remote.dueDate || '') &&
+        localCompleted === Boolean(remote.completed);
+      if (unchanged) return;
+
+      try {
+        const patch = {
+          title: localTitle,
+          notes: localNotes,
+          status: localCompleted ? 'completed' : 'needsAction',
+          due: localDue ? localDue + 'T00:00:00.000Z' : null
+        };
+        Tasks.Tasks.patch(patch, remote.listId, gtId);
+        updated += 1;
+        links.push({
+          localId: String(lt.localId),
+          googleTaskId: gtId,
+          googleTaskListId: remote.listId,
+          googleTaskListName: listTitleById[remote.listId] || 'Google Tasks'
+        });
+      } catch (e) {
+        errors.push('Actualizar tarea: ' + (e && e.message ? e.message : String(e)));
+      }
+    });
+
+    // 2) Borrados hechos en Pulso (tombstones confirmados).
+    const deletedKeys = [];
+    const tomb = Array.isArray(payload.deletedGoogleTaskKeys) ? payload.deletedGoogleTaskKeys : [];
+    tomb.forEach(function (key) {
+      const parts = String(key).split('::');
+      if (parts.length < 2) return;
+      const listId = parts[0];
+      const taskId = parts.slice(1).join('::');
+      try {
+        Tasks.Tasks.remove(listId, taskId);
+        deleted += 1;
+        deletedKeys.push(String(key));
+      } catch (e) {
+        errors.push('Borrar tarea: ' + (e && e.message ? e.message : String(e)));
+      }
+    });
+
+    // 3) Tareas nuevas de Pulso -> lista "Pulso" de Google Tasks.
+    let pulsoListId = '';
+    localTasks.forEach(function (lt) {
+      if (!lt || !lt.localId) return;
+      if (lt.googleTaskId) return;
+      if (String(lt.itemType || 'task') !== 'task') return;
+      if (lt.completed) return;
+      const title = String(lt.title || '').trim();
+      if (!title) return;
+
+      if (!pulsoListId) pulsoListId = ensurePulsoTaskList_(snapshotBefore.lists);
+      const dueDate = lt.dueDate ? String(lt.dueDate) : '';
+
+      // Si ya existe una tarea idéntica en la lista Pulso (respuesta perdida), reutilizarla.
+      const candidate = snapshotBefore.tasks.find(function (t) {
+        return t.listId === pulsoListId && t.title === title && (t.dueDate || '') === dueDate;
+      });
+      if (candidate && !candidate.completed) {
+        links.push({
+          localId: String(lt.localId),
+          googleTaskId: candidate.id,
+          googleTaskListId: candidate.listId,
+          googleTaskListName: listTitleById[pulsoListId] || 'Pulso'
+        });
+        return;
+      }
+
+      try {
+        const resource = {
+          title: title.slice(0, 1024),
+          notes: String(lt.notes || ''),
+          status: 'needsAction'
+        };
+        if (dueDate) resource.due = dueDate + 'T00:00:00.000Z';
+        const newTask = Tasks.Tasks.insert(resource, pulsoListId);
+        const newId = String(newTask.id || '');
+        created += 1;
+        links.push({
+          localId: String(lt.localId),
+          googleTaskId: newId,
+          googleTaskListId: pulsoListId,
+          googleTaskListName: listTitleById[pulsoListId] || 'Pulso'
+        });
+        // Evita duplicar si hay otra tarea local con el mismo título y fecha.
+        snapshotBefore.tasks.push({
+          id: newId, listId: pulsoListId, title: resource.title,
+          notes: resource.notes, dueDate: dueDate,
+          completed: false, updatedAt: String(newTask.updated || '')
+        });
+      } catch (e) {
+        errors.push('Crear tarea: ' + (e && e.message ? e.message : String(e)));
+      }
+    });
+
+    const snapshotAfter = buildGoogleTasksSnapshot_();
+    return {
+      ok: true,
+      available: true,
+      snapshot: { available: true, lists: snapshotAfter.lists, tasks: snapshotAfter.tasks },
+      links: links,
+      applied: { created: created, updated: updated, skipped: skipped, deleted: deleted },
+      deletedKeys: deletedKeys,
+      errors: errors,
+      syncedAt: new Date().toISOString()
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      available: true,
+      error: 'Error sincronizando Google Tasks: ' + (err && err.message ? err.message : String(err))
+    };
   }
 }
 

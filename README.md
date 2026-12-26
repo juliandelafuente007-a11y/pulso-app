@@ -13,3 +13,7 @@ Esta carpeta ya está compilada (sin `node_modules`), exactamente igual que tu p
 2. Pulsa **«1. Abrir hoja PULSO_CLOUD_DB_JFB»** y luego **«2. Copiar código Apps Script»**.
 3. En la hoja de Google Sheets ve a *Extensiones -> Apps Script*, pega el código, guarda y dale a *Implementar -> Nueva implementación -> Aplicación web* (*Ejecutar como: Yo* / *Acceso: Cualquier usuario*).
 4. Pega la URL `/exec` y elige tu **PIN secreto** (mín. 6 caracteres) tanto en tu Mac como en tu móvil. A partir de ese instante ambos dispositivos comparten tareas, notas y leen tu Google Calendar en vivo.
+
+## 3. Activar Google Tasks (opcional pero recomendado)
+1. En el editor de Apps Script pulsa **Servicios → +**, elige **Google Tasks API** y pulsa **Añadir**.
+2. Guarda e implementa una nueva versión. Pulso leerá tus listas de Google Tasks, creará las tareas abiertas de Pulso en la lista «Pulso» y sincronizará cambios y completados.
